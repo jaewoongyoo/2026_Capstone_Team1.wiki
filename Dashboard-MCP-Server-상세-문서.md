@@ -1,699 +1,1194 @@
-# MCP Server 문서
+# Dashboard MCP Server 상세 기술 문서 (Deep Dive)
 
-## 개요
+## 0. 문서 기준
 
-`mcp-server`는 Dashboard 백엔드 API를 MCP(Model Context Protocol) 도구로 감싸는 TypeScript 기반 서버입니다. Claude Desktop, Cursor 같은 MCP 클라이언트에서 Dashboard API를 직접 호출할 수 있도록 인증, 대시보드, 장비, 센서, 위젯 관련 기능을 도구 형태로 제공합니다.
+이 문서는 Dashboard 프로젝트의 `mcp-server` 폴더를 GitHub Wiki에 올리기 위한 기술 문서입니다.
 
-기준 경로: `/mcp-server`  
-제외 대상: `node_modules`, 빌드 산출물, 개인 `.env`
-
-## 기술 스택
-
-- Node.js
-- TypeScript
-- MCP SDK
-- REST API 연동
-- stdio 기반 MCP Transport
-- Dashboard Backend API
-
-## 폴더 구조
+기준 경로:
 
     mcp-server/
-    ├─ .env.example
-    ├─ API_INTEGRATION.md
-    ├─ README.md
-    ├─ package.json
-    ├─ package-lock.json
-    ├─ tsconfig.json
-    ├─ tsconfig.scripts.json
-    ├─ config/
-    │  ├─ api-protocol.json
-    │  ├─ claude-desktop.example.json
-    │  ├─ claude-desktop-no-cwd.example.json
-    │  └─ cursor-mcp.example.json
-    ├─ scripts/
-    │  ├─ ollama-chat.ts
-    │  ├─ smoke-test.ts
-    │  └─ widget-test.ts
-    └─ src/
-       ├─ index.ts
-       ├─ client/
-       │  └─ dashboardApi.ts
-       ├─ config/
-       │  └─ env.ts
-       ├─ tools/
-       │  ├─ auth.ts
-       │  ├─ dashboard.ts
-       │  ├─ equipment.ts
-       │  ├─ health.ts
-       │  ├─ index.ts
-       │  ├─ protocol.ts
-       │  ├─ sensor.ts
-       │  ├─ utils.ts
-       │  └─ widget.ts
-       └─ types/
-          └─ api.ts
 
-## 루트 파일 설명
+참고 사항:
 
-### `.env.example`
+- 루트 `mcp-server`에는 현재 `src/http.ts`가 없고, `2026_Capstone_Team1/mcp-server/src/http.ts`에는 HTTP Bridge/NLP 라우터가 존재합니다.
+- 기존 문서의 핵심 기능인 `http.ts` 자연어 브릿지 내용은 실제 팀 폴더 기준으로 포함했습니다.
+- `node_modules`는 설치 산출물이므로 문서화/위키 업로드 대상에서 제외합니다.
+- `.env` 실제 파일과 비밀번호, 토큰은 보안상 위키에 올리지 않습니다.
 
-MCP 서버 실행에 필요한 환경변수 예시 파일입니다. 실제 운영 환경에서는 `.env` 파일을 별도로 만들고, 민감 정보는 Git에 커밋하지 않습니다.
+---
 
-주요 설정 목적:
+## 1. MCP Server 개요
 
-- Dashboard 백엔드 API 주소
-- 테스트 또는 MCP 호출용 계정 정보
-- 실행 환경별 옵션
+`mcp-server`는 Dashboard 백엔드 API를 MCP(Model Context Protocol) 도구로 감싸는 TypeScript 기반 서버입니다.
 
-주의사항:
+주요 목적:
 
-- `.env`에는 실제 비밀번호나 토큰이 들어갈 수 있으므로 GitHub Wiki에는 실제 값을 올리지 않습니다.
-- Wiki에는 `.env.example` 기준으로만 설명합니다.
+- Claude Desktop, Cursor 같은 MCP 클라이언트에서 Dashboard API 호출
+- 대시보드, 장비, 센서, 위젯 기능을 Tool 형태로 제공
+- 백엔드 API와 LLM 사이의 안전한 중간 계층 역할
+- 자연어 기반 위젯 생성/조회/자동 배치 지원
+- API 호출 전 식별자 매핑, 응답 제한, 권한 위험도 기준 제공
 
-### `package.json`
+운영 방식은 크게 두 가지입니다.
 
-Node.js 프로젝트 설정 파일입니다.
+1. MCP Stdio Server
+
+    - `src/index.ts`
+    - Claude Desktop, Cursor 같은 MCP 클라이언트와 stdio로 연결
+    - LLM이 등록된 Tool을 호출하는 구조
+
+2. HTTP Bridge Server
+
+    - `src/http.ts`
+    - 포트 `3333`
+    - 프론트엔드 대화창에서 자연어를 보내면 자체 NLP 라우터가 의도를 해석
+    - 위젯 생성 같은 위험 동작은 즉시 실행하지 않고 PendingAction으로 대기
+
+---
+
+## 2. 전체 디렉토리 및 파일 명세
+
+    mcp-server/
+    ├── .env.example
+    ├── README.md
+    ├── API_INTEGRATION.md
+    ├── package.json
+    ├── package-lock.json
+    ├── tsconfig.json
+    ├── tsconfig.scripts.json
+    ├── config/
+    │   ├── api-protocol.json
+    │   ├── claude-desktop.example.json
+    │   ├── claude-desktop-no-cwd.example.json
+    │   └── cursor-mcp.example.json
+    ├── scripts/
+    │   ├── ollama-chat.ts
+    │   ├── smoke-test.ts
+    │   └── widget-test.ts
+    └── src/
+        ├── index.ts
+        ├── http.ts
+        ├── client/
+        │   └── dashboardApi.ts
+        ├── config/
+        │   └── env.ts
+        ├── tools/
+        │   ├── auth.ts
+        │   ├── dashboard.ts
+        │   ├── equipment.ts
+        │   ├── health.ts
+        │   ├── index.ts
+        │   ├── protocol.ts
+        │   ├── sensor.ts
+        │   ├── utils.ts
+        │   └── widget.ts
+        └── types/
+            └── api.ts
+
+---
+
+## 3. 루트 파일 명세
+
+### 3.1. `.env.example`
+
+환경변수 예시 파일입니다.
 
 역할:
 
-- MCP 서버 실행 스크립트 정의
-- TypeScript 빌드 스크립트 정의
-- 테스트/유틸리티 스크립트 정의
-- MCP SDK 및 관련 라이브러리 의존성 정의
+- Dashboard 백엔드 API 주소 설정
+- 기본 인증 토큰 또는 접속 설정 예시 제공
+- SSL 검증 옵션 등 실행 환경 설정 예시 제공
 
-### `package-lock.json`
+보안 주의:
+
+- 실제 `.env`는 Git에 커밋하지 않습니다.
+- JWT, DB 비밀번호, 운영 계정 비밀번호는 위키에 적지 않습니다.
+- Wiki에는 `.env.example` 기준으로만 설명합니다.
+
+---
+
+### 3.2. `README.md`
+
+MCP 서버의 기본 사용 문서입니다.
+
+포함 내용:
+
+- MCP 서버 개요
+- 설치 방법
+- 실행 방법
+- Claude Desktop / Cursor 연동 방법
+- MVP 범위
+- 사용 가능한 Tool 설명
+
+---
+
+### 3.3. `API_INTEGRATION.md`
+
+Dashboard 백엔드 API와 MCP 서버의 연동 규칙 문서입니다.
+
+주요 내용:
+
+- 백엔드 API 식별자 매핑 규칙
+- Entity PK 사용 기준
+- equipmentId, equipmentEntityId, dashboardId 혼동 방지 규칙
+- 페이지네이션 처리 기준
+- LLM 응답 토큰 폭주 방지를 위한 응답 제한 정책
+- API 호출 실패 시 처리 정책
+
+중요성:
+
+- MCP는 LLM이 API를 대신 호출하는 구조이므로 잘못된 식별자 사용을 막아야 합니다.
+- 특히 장비명 중복, 센서명 중복, dashboard별 데이터 범위 문제를 문서화하는 핵심 파일입니다.
+
+---
+
+### 3.4. `package.json`
+
+Node.js 프로젝트 설정 파일입니다.
+
+주요 역할:
+
+- TypeScript 기반 MCP 서버 실행 스크립트 정의
+- HTTP Bridge 실행 스크립트 정의
+- 테스트 스크립트 정의
+- 의존성 관리
+
+주요 스크립트:
+
+    npm run dev
+    npm run build
+    npm start
+    npm run http
+    npm run start:http
+    npm run smoke
+    npm run widget-test
+    npm run ollama-chat
+    npm run typecheck
+
+주요 의존성:
+
+- `@modelcontextprotocol/sdk`
+- `zod`
+
+개발 의존성:
+
+- `typescript`
+- `tsx`
+- `@types/node`
+
+---
+
+### 3.5. `package-lock.json`
 
 npm 의존성 버전 잠금 파일입니다.
 
 역할:
 
-- 동일한 패키지 버전으로 재설치 가능하게 보장
-- 개발자별 설치 환경 차이 최소화
-- CI/CD 또는 로컬 설치 시 재현성 확보
+- 동일한 의존성 버전으로 재현 가능한 설치 보장
+- 개발자별 환경 차이 최소화
+- CI/CD 또는 배포 환경에서 패키지 버전 고정
 
-### `tsconfig.json`
+---
+
+### 3.6. `tsconfig.json`
 
 MCP 서버 본체 TypeScript 컴파일 설정입니다.
 
 역할:
 
-- TypeScript 컴파일 대상 지정
-- 모듈 해석 방식 설정
-- 출력 경로 및 타입 검사 기준 정의
+- `src/` 기준 컴파일 설정
+- ESM 모듈 환경 설정
+- `dist/` 빌드 산출물 생성 기준 정의
+- 타입 검증 기준 제공
 
-### `tsconfig.scripts.json`
+---
 
-`scripts/` 폴더의 테스트/유틸리티 스크립트 실행을 위한 별도 TypeScript 설정입니다.
+### 3.7. `tsconfig.scripts.json`
 
-역할:
-
-- 서버 본체와 별개로 테스트 스크립트 실행 환경 구성
-- smoke test, widget test, ollama chat 스크립트 실행 지원
-
-### `README.md`
-
-MCP 서버 사용 가이드 문서입니다.
-
-포함 내용:
-
-- 프로젝트 개요
-- 설치 방법
-- 실행 방법
-- MCP 클라이언트 연동 방법
-- 주요 도구 사용 방식
-
-### `API_INTEGRATION.md`
-
-Dashboard 백엔드 API와 MCP 서버의 연동 방식을 정리한 문서입니다.
-
-포함 내용:
-
-- API 호출 구조
-- 인증 방식
-- 주요 엔드포인트 설명
-- MCP 도구와 백엔드 API 매핑
-- 프론트/백엔드/MCP 연동 기준
-
-## config 폴더
-
-`config/` 폴더는 MCP 클라이언트 연결 설정과 API 프로토콜 정보를 보관합니다.
-
-### `config/api-protocol.json`
-
-Dashboard API 프로토콜 명세 파일입니다.
+`scripts/` 폴더의 TypeScript 실행/검증용 설정입니다.
 
 역할:
 
-- MCP 서버가 노출할 수 있는 API 구조 문서화
-- 백엔드 API 엔드포인트, 요청 파라미터, 응답 구조 정리
-- `protocol` 관련 MCP 도구에서 참조 가능
+- smoke test, widget test, ollama chat 등 보조 스크립트 타입 검사
+- 서버 본체와 테스트 스크립트 설정 분리
 
-활용 방식:
+---
 
-- API 사용법 확인
-- 프론트엔드 연동 시 API 계약 확인
-- MCP 클라이언트에서 사용 가능한 기능 범위 파악
+## 4. config 폴더 상세
 
-### `config/claude-desktop.example.json`
+### 4.1. `config/api-protocol.json`
 
-Claude Desktop에서 MCP 서버를 연결하기 위한 예시 설정 파일입니다.
+MCP가 접근 가능한 Dashboard API 명세서입니다.
 
 역할:
 
-- Claude Desktop MCP 서버 등록 예시 제공
-- 서버 실행 명령어와 작업 디렉터리 설정 예시 포함
+- API 화이트리스트 제공
+- API별 권한/위험도 명세
+- LLM이 호출 가능한 API 범위 제한
+- 요청 파라미터와 응답 구조 참고
+- MCP Tool과 백엔드 API 매핑 기준 제공
 
-### `config/claude-desktop-no-cwd.example.json`
+중요성:
 
-작업 디렉터리(`cwd`) 없이 Claude Desktop에 MCP 서버를 등록하는 예시 설정 파일입니다.
+- LLM이 임의로 아무 API나 호출하지 않도록 제한하는 안전장치입니다.
+- 위험도가 높은 API는 별도 확인 절차 또는 제한 정책이 필요합니다.
+
+---
+
+### 4.2. `config/claude-desktop.example.json`
+
+Claude Desktop MCP 연결 예시 파일입니다.
+
+역할:
+
+- Claude Desktop에서 `mcp-server`를 등록하는 설정 예시 제공
+- 로컬 MCP 서버 실행 명령어와 경로 예시 제공
+
+---
+
+### 4.3. `config/claude-desktop-no-cwd.example.json`
+
+`cwd` 없이 Claude Desktop에 MCP 서버를 등록하는 예시입니다.
 
 사용 시점:
 
-- 클라이언트 환경에서 `cwd` 설정이 필요 없거나 동작하지 않는 경우
+- Claude Desktop에서 작업 디렉터리 지정이 불안정한 경우
 - 절대 경로 기반 실행이 필요한 경우
+- Windows 환경에서 경로 문제가 발생하는 경우
 
-### `config/cursor-mcp.example.json`
+---
 
-Cursor에서 MCP 서버를 연결하기 위한 예시 설정 파일입니다.
+### 4.4. `config/cursor-mcp.example.json`
 
-역할:
-
-- Cursor MCP 설정 예시 제공
-- Dashboard MCP 서버를 Cursor에서 호출 가능하게 구성
-
-## scripts 폴더
-
-`scripts/` 폴더는 MCP 서버와 Dashboard API를 검증하기 위한 테스트/보조 스크립트를 포함합니다.
-
-### `scripts/ollama-chat.ts`
-
-Ollama 기반 로컬 채팅/테스트용 스크립트입니다.
+Cursor MCP 설정 예시입니다.
 
 역할:
 
-- 로컬 LLM과 Dashboard API 또는 MCP 기능을 연결해 테스트
-- 자연어 기반 API 호출 흐름 검증
-- 개발 중 MCP 도구 호출 시나리오 확인
+- Cursor에서 Dashboard MCP 서버를 연결하는 설정 제공
+- 개발 중 Cursor에서 직접 Dashboard Tool 호출 가능
 
-사용 목적:
+---
 
-- MCP 도구가 실제 대화형 환경에서 정상 동작하는지 확인
-- 로컬 모델 기반 테스트 자동화 또는 수동 테스트 보조
+## 5. scripts 폴더 상세
 
-### `scripts/smoke-test.ts`
+### 5.1. `scripts/smoke-test.ts`
 
-기본 동작 확인용 smoke test 스크립트입니다.
+기본 연결 테스트 스크립트입니다.
 
-검증 목적:
+검증 범위:
 
-- 서버 기본 연결 확인
-- 인증 가능 여부 확인
-- 주요 API가 최소 수준으로 정상 응답하는지 확인
+- MCP 서버 또는 Dashboard API 기본 연결
+- 백엔드 health check
+- 인증 흐름
+- 주요 API 최소 응답 확인
 
 사용 시점:
 
-- 서버 배포 직후
-- 환경변수 변경 후
-- 백엔드 API 주소 변경 후
+- 배포 직후
+- API 주소 변경 후
+- `.env` 수정 후
 - MCP 서버 수정 후 빠른 정상성 확인
 
-### `scripts/widget-test.ts`
+---
 
-위젯 관련 API 테스트 스크립트입니다.
+### 5.2. `scripts/widget-test.ts`
 
-검증 목적:
+위젯 API 테스트 스크립트입니다.
+
+검증 범위:
 
 - 위젯 생성
 - 위젯 조회
 - 위젯 수정
 - 위젯 삭제
-- 레이아웃 관련 동작 확인
+- 레이아웃 관련 요청 검증
+- 센서 기반 위젯 생성 흐름 검증
 
 사용 시점:
 
-- 대시보드 위젯 기능 수정 후
-- 프론트 위젯 연동 전 사전 검증
-- 배포 후 위젯 API 정상성 확인
+- 프론트 위젯 연동 전
+- 위젯 API 수정 후
+- 자동 위젯 생성 로직 변경 후
 
-## src 폴더
+---
 
-`src/` 폴더는 MCP 서버의 실제 TypeScript 소스 코드입니다.
+### 5.3. `scripts/ollama-chat.ts`
 
-## src/index.ts
-
-MCP 서버의 진입점입니다.
+Ollama 기반 로컬 대화형 테스트 스크립트입니다.
 
 역할:
 
-- MCP 서버 인스턴스 생성
+- 로컬 LLM과 Dashboard API/MCP 기능을 연결해 테스트
+- 자연어 기반 명령이 실제 API 호출로 이어지는 흐름 검증
+- HTTP Bridge 또는 Tool 호출 시나리오 보조 테스트
+
+사용 목적:
+
+- “장비 상태 보여줘”
+- “온도 센서 위젯 만들어줘”
+- “대시보드에 센서 그래프 추가해줘”
+
+같은 자연어 명령을 로컬 환경에서 검증할 수 있습니다.
+
+---
+
+## 6. src 폴더 핵심 구조
+
+`src/`는 MCP 서버의 실제 TypeScript 소스 코드입니다.
+
+주요 구성:
+
+- `index.ts`: MCP Stdio Server 진입점
+- `http.ts`: HTTP Bridge 및 자연어 라우터
+- `client/dashboardApi.ts`: Spring Backend API 클라이언트
+- `config/env.ts`: 환경변수 로더
+- `tools/*`: MCP Tool 구현체
+- `types/api.ts`: API 타입 정의
+
+---
+
+## 7. 핵심 모듈 상세 분석
+
+## 7.1. `src/index.ts`: MCP Stdio Server 진입점
+
+MCP 클라이언트가 직접 연결할 때 사용되는 서버 진입점입니다.
+
+역할:
+
+- MCP Server 인스턴스 생성
 - stdio transport 연결
-- 각 tool 모듈 등록
-- 클라이언트 요청 대기
+- DashboardApiClient 초기화
+- Tool Registry 등록
+- Claude Desktop, Cursor 등 MCP 클라이언트 요청 처리
 
 동작 흐름:
 
-    1. 환경 설정 로드
-    2. Dashboard API 클라이언트 준비
-    3. MCP 서버 생성
-    4. auth/dashboard/equipment/sensor/widget 등 도구 등록
-    5. stdio transport로 MCP 클라이언트와 연결
+    1. 환경변수 로드
+    2. DashboardApiClient 생성
+    3. MCP Server 생성
+    4. registerTools 호출
+    5. stdio transport로 클라이언트와 연결
+    6. LLM Tool 호출 대기
 
-## src/client 폴더
+특징:
 
-Dashboard 백엔드 API 호출을 담당하는 클라이언트 코드가 위치합니다.
+- HTTP 서버가 아니라 MCP 표준 stdio 방식입니다.
+- Claude Desktop/Cursor 연동에 적합합니다.
 
-### `src/client/dashboardApi.ts`
+---
 
-Dashboard 백엔드와 통신하는 REST API 클라이언트입니다.
+## 7.2. `src/http.ts`: HTTP Bridge 및 NLP 기반 자연어 라우터 엔진
 
-역할:
+프론트엔드 대화창에서 사용자가 텍스트를 입력하면, 이 파일의 HTTP 서버가 요청을 받아 처리합니다.
 
-- API base URL 관리
-- 로그인/토큰 기반 인증 처리
-- 공통 HTTP 요청 처리
-- JSON 요청/응답 처리
-- API 에러 응답 처리
-- 각 tool에서 공통으로 사용할 API 호출 함수 제공
+기본 포트:
 
-주요 책임:
+    3333
 
-- MCP 도구는 직접 fetch를 반복하지 않고 이 클라이언트를 통해 백엔드와 통신합니다.
-- 인증 토큰이 필요한 요청에 Authorization 헤더를 붙입니다.
-- 백엔드 응답 형식을 MCP 도구에서 쓰기 쉬운 형태로 전달합니다.
+환경변수로 변경 가능:
 
-## src/config 폴더
-
-환경변수와 실행 설정을 관리합니다.
-
-### `src/config/env.ts`
-
-MCP 서버 실행 환경을 읽고 정리하는 파일입니다.
+    MCP_HTTP_PORT=3333
 
 역할:
 
-- `.env` 또는 프로세스 환경변수 로드
-- Dashboard API 주소 설정
-- 계정/인증 관련 설정 로드
-- 기본값 처리
-- 잘못된 환경 설정 방지
+- 프론트엔드와 MCP/백엔드 사이의 HTTP Bridge
+- 자연어 명령 파싱
+- 장비/센서/위젯 관련 의도 분석
+- 위젯 생성 계획 수립
+- 사용자 확인 후 실제 API 실행
+- 위험 동작의 즉시 실행 방지
 
-관리 포인트:
+---
 
-- 운영 환경에서는 실제 비밀값을 코드에 넣지 않습니다.
-- 배포 또는 로컬 실행 시 환경변수로 설정합니다.
+### 7.2.1. 어휘 사전 기반 매칭
 
-## src/tools 폴더
+`http.ts`는 LLM API에만 의존하지 않고, 자체 정규식/어휘 사전 기반으로 사용자의 자연어를 해석합니다.
 
-MCP 클라이언트에 노출되는 도구들이 위치합니다.
+대표 사전:
 
-각 파일은 특정 도메인의 Dashboard API를 MCP tool 형태로 등록합니다.
+- `SUPPORTED_WIDGET_VISUALIZATIONS`
+- `SENSOR_KEYWORDS`
 
-### `src/tools/index.ts`
+예시 매핑:
 
-tool 모듈 통합 등록 파일입니다.
+    "선 그래프", "라인", "추이" -> TREND
+    "막대", "바 차트" -> BAR
+    "게이지", "계기판" -> GAUGE
+    "상태", "status" -> STATUS
+    "로그", "log" -> LOG
+
+센서 키워드 예시:
+
+    "온도", "temp", "temperature"
+    "압력", "pressure"
+    "전력", "power"
+    "유량", "flow"
+    "상태", "state", "status"
+    "로그", "message", "log"
+
+이 방식의 장점:
+
+- 응답이 빠름
+- 비용 없음
+- 결정적 결과 제공
+- 프론트 대화형 기능에서 예측 가능성 높음
+
+---
+
+### 7.2.2. 의도 파악 알고리즘
+
+대표 함수:
+
+    isWidgetCreateRequest(text)
+    findWidgetEquipment(...)
+    findWidgetSensor(...)
+    isApplyConfirmation(...)
+    normalizeLoose(...)
+
+기능:
+
+- 사용자가 위젯 생성을 원하는지 판단
+- 삭제/수정 의도가 섞인 문장은 생성 요청에서 제외
+- 장비명을 정확히 입력하지 않아도 유사 매칭
+- 센서명을 정확히 입력하지 않아도 키워드 기반 매칭
+- “진행해”, “적용해”, “확인”, “만들어” 같은 확인 응답 감지
+
+예시:
+
+    사용자 입력:
+    "ETCHER 온도 선 그래프 만들어줘"
+
+    파싱 결과:
+    장비 후보: ETCHER
+    센서 후보: 온도/temp 계열
+    위젯 타입: TREND
+    실행 방식: 즉시 생성하지 않고 PendingAction 등록
+
+---
+
+### 7.2.3. normalizeLoose 기반 느슨한 매칭
+
+사용자 입력과 실제 장비/센서 이름은 완전히 일치하지 않을 수 있습니다.
+
+예시:
+
+    사용자 입력: "cvd chamber"
+    실제 장비명: "CVD-CHAMBER-01"
+
+    사용자 입력: "heater temp"
+    실제 센서명: "Heater_Temp_Zone1"
+
+`normalizeLoose`는 공백, 하이픈, 언더스코어, 대소문자 차이를 줄여서 비교합니다.
+
+목적:
+
+- 자연어 입력 허용 범위 확대
+- 장비/센서명 정확 입력 부담 감소
+- 프론트 대화형 UX 개선
+
+---
+
+### 7.2.4. 안전 지연 실행: PendingAction 상태 머신
+
+위젯 생성이나 레이아웃 변경은 실제 DB를 변경하는 작업입니다.  
+따라서 `http.ts`는 자연어를 받자마자 바로 POST/PUT 요청을 보내지 않습니다.
+
+핵심 타입:
+
+    PendingAction
+
+핵심 저장소:
+
+    pendingActions = new Map<string, PendingAction>()
+
+TTL:
+
+    5분
+    5 * 60 * 1000
+
+동작 방식:
+
+    1. 사용자가 위젯 생성 요청 입력
+    2. 서버가 장비/센서/위젯 타입을 분석
+    3. buildWidgetPlan으로 실행 계획 생성
+    4. 실제 실행 함수는 pendingActions에 저장
+    5. 프론트에는 “이렇게 만들까요?” 형태로 응답
+    6. 사용자가 “적용해”, “진행해”라고 입력
+    7. isApplyConfirmation 통과
+    8. pendingActions에서 action을 꺼내 실제 API 호출
+    9. 실행 후 pending action 삭제
+
+장점:
+
+- 오작동으로 DB 변경되는 위험 감소
+- 사용자가 최종 확인 가능
+- LLM 또는 NLP 오판에 대한 안전장치 확보
+
+---
+
+### 7.2.5. buildWidgetPlan
+
+대표 함수:
+
+    buildWidgetPlan(message, equipment, widgets)
 
 역할:
 
-- auth, dashboard, equipment, sensor, widget, health, protocol 도구를 한 곳에서 묶어 등록
-- `src/index.ts`에서 전체 tool 등록을 단순화
+- 사용자 자연어 요청을 위젯 생성 계획으로 변환
+- 장비 식별
+- 센서 식별
+- 위젯 타입 결정
+- 차트 타입 결정
+- 대시보드 내 배치 정보 계산
+- 최종 실행 전 프론트 확인용 계획 생성
 
-### `src/tools/auth.ts`
+결과 예시:
 
-인증 관련 MCP 도구를 정의합니다.
+    장비: ETCHER-01
+    센서: Chamber_Pressure
+    위젯 타입: TREND
+    차트 타입: line
+    대시보드 위치: x/y/w/h 자동 계산
+    실행 상태: Pending
+
+---
+
+## 7.3. `src/client/dashboardApi.ts`: 초경량 Dashboard API 클라이언트
+
+Spring Boot 백엔드와 통신하는 커스텀 HTTP 클라이언트입니다.
+
+특징:
+
+- `axios` 또는 `node-fetch` 미사용
+- Node 기본 `node:http`, `node:https` 사용
+- `ApiResponse<T>` 표준 응답 처리
+- Bearer Token 자동 주입
+- HTTPS 인증서 검증 옵션 지원
+
+주요 메서드:
+
+    get<T>(path)
+    post<T>(path, body)
+    put<T>(path, body)
+    delete<T>(path)
+    setToken(token)
+
+동작 흐름:
+
+    1. AppConfig에서 DASHBOARD_API_BASE_URL 로드
+    2. 요청 URL 생성
+    3. JSON body 직렬화
+    4. Authorization 헤더 추가
+    5. 백엔드 API 호출
+    6. ApiResponse<T> 파싱
+    7. success=false면 Error 발생
+    8. success=true면 data 반환
+
+중요 설계:
+
+- 백엔드가 `success=false`를 반환하면 MCP Tool까지 실패가 전달됩니다.
+- LLM은 “API 호출 실패”를 인지할 수 있습니다.
+- API 에러가 조용히 무시되지 않습니다.
+
+---
+
+## 7.4. `src/config/env.ts`: 환경변수 로더
+
+환경 설정을 읽고 MCP 서버 실행에 필요한 AppConfig를 구성합니다.
+
+관리 대상:
+
+- Dashboard API Base URL
+- Dashboard API Token
+- HTTPS 인증서 검증 여부
+- 기타 실행 환경 옵션
+
+주의사항:
+
+- 운영 비밀값은 코드에 넣지 않습니다.
+- `.env.example`에는 예시만 둡니다.
+- 실제 운영 설정은 서버 환경변수 또는 별도 secret으로 관리합니다.
+
+---
+
+## 7.5. `src/types/api.ts`: 백엔드 API 타입 정의
+
+Dashboard 백엔드 API Request/Response 타입을 정의합니다.
+
+역할:
+
+- `ApiResponse<T>` 표준 응답 타입
+- Dashboard 타입
+- Equipment 타입
+- Sensor 타입
+- Widget 타입
+- Auth 타입
+- Sensor History 타입
+
+목적:
+
+- Tool 구현 시 타입 안정성 확보
+- 백엔드 응답 필드 변경 시 컴파일 단계에서 문제 발견
+- 잘못된 API 응답 접근 방지
+
+---
+
+## 8. tools 폴더 상세
+
+`src/tools/`는 MCP SDK에 등록되는 Tool 비즈니스 로직입니다.
+
+각 파일은 특정 도메인의 API를 MCP Tool 형태로 변환합니다.
+
+---
+
+### 8.1. `src/tools/index.ts`
+
+모든 Tool을 MCP Server 객체에 바인딩하는 레지스트리입니다.
+
+역할:
+
+- auth tool 등록
+- dashboard tool 등록
+- equipment tool 등록
+- sensor tool 등록
+- widget tool 등록
+- health tool 등록
+- protocol tool 등록
+
+`src/index.ts`는 이 파일을 통해 전체 Tool을 한 번에 등록합니다.
+
+---
+
+### 8.2. `src/tools/auth.ts`
+
+인증 관련 Tool입니다.
 
 주요 기능:
 
 - 로그인
+- 토큰 설정
 - 현재 사용자 정보 조회
-- 인증 토큰 기반 요청 테스트
 - 인증 상태 확인
 
 사용 목적:
 
-- MCP 클라이언트가 Dashboard API를 호출하기 전 인증을 수행
-- API 호출 권한이 필요한 도구들의 선행 단계
+- Dashboard API 호출 전 인증
+- 권한 필요한 API의 선행 작업
+- MCP 클라이언트에서 세션 확보
 
-### `src/tools/dashboard.ts`
+---
 
-대시보드 관련 MCP 도구를 정의합니다.
+### 8.3. `src/tools/dashboard.ts`
+
+대시보드 관련 Tool입니다.
 
 주요 기능:
 
-- 대시보드 생성
+- 대시보드 조회
 - 대시보드 목록 조회
-- 대시보드 상세 조회
+- 대시보드 생성
 - 대시보드 수정
 - 대시보드 삭제
 
 사용 목적:
 
-- 사용자의 대시보드 구성 관리
-- 장비/위젯이 연결될 상위 리소스 관리
+- 사용자의 대시보드 리소스 관리
+- 장비/센서/위젯이 연결될 상위 컨테이너 관리
 
-### `src/tools/equipment.ts`
+---
 
-장비 관련 MCP 도구를 정의합니다.
+### 8.4. `src/tools/equipment.ts`
+
+장비 관련 Tool입니다.
 
 주요 기능:
 
-- 장비 생성
-- 장비 조회
+- 장비 목록 조회
+- 장비 단건 조회
 - 대시보드별 장비 조회
-- 전체 장비 검색
-- 장비 수정
-- 장비 삭제
-- Discovery 또는 자동 탐지 결과 반영
+- 장비 검색
+- 현재 상태 조회
+- 자동 탐지 장비 반영
 
-사용 목적:
+주의사항:
 
-- 프론트의 장비 목록/검색/자동 검색 기능과 연결
-- MQTT 또는 시뮬레이터 기반 장비 등록 흐름 검증
-- 대시보드에 장비를 매핑하는 작업 지원
+- equipmentId 문자열은 장비명처럼 쓰일 수 있습니다.
+- 실제 DB PK가 필요한 경우 equipmentEntityId를 사용해야 합니다.
+- 여러 dashboard에 같은 장비명이 있으면 모호성이 발생할 수 있습니다.
 
-### `src/tools/sensor.ts`
+---
 
-센서 관련 MCP 도구를 정의합니다.
+### 8.5. `src/tools/sensor.ts`
+
+센서 관련 Tool입니다.
 
 주요 기능:
 
-- 센서 생성
 - 센서 조회
 - 장비별 센서 조회
 - 센서 검색
+- 센서 현재값 조회
 - 센서 이력 조회
-- 숫자형/문자형 센서 데이터 확인
 
 사용 목적:
 
-- 장비 하위 센서 관리
-- 실시간 데이터 저장 결과 확인
 - 위젯 데이터 소스 확인
+- MQTT/Telemetry 저장 결과 확인
+- 장비 하위 센서 구조 확인
 
-### `src/tools/widget.ts`
+---
 
-위젯 관련 MCP 도구를 정의합니다.
+### 8.6. `src/tools/widget.ts`: 결정적 자동화의 핵심
+
+위젯 관련 Tool입니다.
 
 주요 기능:
 
 - 위젯 생성
 - 위젯 조회
-- 대시보드별 위젯 조회
 - 위젯 수정
 - 위젯 삭제
+- 장비별 위젯 조회
 - 위젯 레이아웃 검증
-- 센서 기반 위젯 연결 확인
+- 장비 기반 자동 위젯 생성
 
-사용 목적:
+---
 
-- 프론트 대시보드 화면 구성 검증
-- 실시간 센서 데이터를 표시할 위젯 설정 관리
-- 위젯 위치/크기/데이터 소스 관련 API 테스트
+### 8.6.1. get_widgets 응답 제한
 
-### `src/tools/health.ts`
+위젯이 수백 개 이상 존재할 경우, LLM 컨텍스트가 과도하게 커질 수 있습니다.
 
-서버 상태 및 진단 관련 MCP 도구를 정의합니다.
+따라서 `limitArray()`를 통해 응답 개수를 제한합니다.
+
+기본 정책:
+
+    기본 limit: 50
+    최대 limit: 200
+
+목적:
+
+- LLM 토큰 초과 방지
+- MCP 응답 안정성 확보
+- 불필요한 대용량 응답 차단
+
+---
+
+### 8.6.2. auto_create_widgets_for_equipment
+
+장비 하나를 기준으로 센서 목록을 조회한 뒤, 센서 타입에 맞는 위젯을 자동 생성합니다.
+
+핵심 함수:
+
+    inferWidgetType(sensor)
+    inferChartType(widgetType)
+
+자동 분류 규칙:
+
+    센서명에 log 포함:
+        LOG 위젯
+        chartType: log
+        width: 6
+        height: 3
+
+    dataType이 BOOLEAN 또는 STRING:
+        STATUS 위젯
+        chartType: status
+        width: 3
+        height: 3
+
+    dataType이 FLOAT 또는 INTEGER:
+        GAUGE 또는 TREND 계열
+        chartType: line 또는 gauge 계열
+        width: 3
+        height: 3
+
+장점:
+
+- LLM이 잘못된 차트 타입을 선택하는 위험 감소
+- 백엔드 API validation 에러 감소
+- 센서 데이터 타입과 위젯 표현 방식 일관성 확보
+- 프론트에서 바로 표시 가능한 위젯 구성 가능
+
+---
+
+### 8.7. `src/tools/health.ts`
+
+서버 상태 점검 Tool입니다.
 
 주요 기능:
 
-- 백엔드 서버 health check
-- API 연결 상태 확인
-- MCP 서버와 Dashboard API 간 통신 가능 여부 확인
-- 배포 후 기본 정상성 점검
+- 백엔드 health check
+- API 연결 확인
+- MCP 서버 설정 확인
+- 운영 진단용 정보 제공
 
-사용 목적:
+사용 시점:
 
-- 배포 직후 서버 상태 확인
-- API base URL 설정 오류 확인
-- 장애 발생 시 1차 진단
+- 배포 직후
+- API 주소 변경 후
+- 서버 장애 확인 시
+- MCP Tool 호출 실패 원인 분석 시
 
-### `src/tools/protocol.ts`
+---
 
-API 프로토콜 정보를 제공하는 MCP 도구를 정의합니다.
+### 8.8. `src/tools/protocol.ts`
+
+API 접근 규격 정보를 제공하는 Tool입니다.
+
+역할:
+
+- `config/api-protocol.json` 내용을 MCP Tool로 제공
+- LLM이 사용 가능한 API 범위를 이해하도록 도움
+- API별 위험도, 권한, 요청 구조 확인
+
+---
+
+### 8.9. `src/tools/utils.ts`
+
+공통 유틸리티 함수입니다.
 
 주요 기능:
 
-- `config/api-protocol.json` 기반 API 명세 조회
-- 사용 가능한 API 목록 확인
-- 요청/응답 구조 확인
+- 배열 응답 제한
+- Tool 응답 텍스트 포맷팅
+- 반복 로직 분리
 
-사용 목적:
+대표 함수:
 
-- 프론트엔드 연동 전 API 계약 확인
-- MCP 클라이언트에서 사용 가능한 기능 파악
-- Swagger 외부에서도 API 구조 참고
+    limitArray()
+    toToolText()
 
-### `src/tools/utils.ts`
+목적:
 
-tool 구현에서 공통으로 사용하는 유틸리티 함수 모음입니다.
+- Tool 구현 중복 제거
+- 대용량 응답 방지
+- MCP 응답 형식 통일
 
-역할:
+---
 
-- 공통 응답 포맷 처리
-- 에러 메시지 정리
-- 입력값 변환
-- 반복되는 tool 처리 로직 분리
+## 9. 데이터 플로우
 
-## src/types 폴더
+### 9.1. MCP Stdio 방식
 
-TypeScript 타입 정의가 위치합니다.
+    Claude Desktop / Cursor
+        ↓
+    MCP Tool 호출
+        ↓
+    src/index.ts
+        ↓
+    src/tools/*.ts
+        ↓
+    DashboardApiClient
+        ↓
+    Spring Boot Backend API
+        ↓
+    PostgreSQL / Redis / RabbitMQ / MQTT 연동 데이터
+        ↓
+    응답 반환
 
-### `src/types/api.ts`
+---
 
-Dashboard API 요청/응답 타입을 정의합니다.
+### 9.2. HTTP Bridge 자연어 방식
 
-역할:
+예시 입력:
 
-- API 응답 타입 정의
-- 인증 응답 타입 정의
-- 대시보드/장비/센서/위젯 관련 타입 정의
-- tool 구현 시 타입 안정성 제공
+    "ETCHER 장비 온도 센서를 선 그래프로 만들어줘"
 
-사용 목적:
+처리 흐름:
 
-- API 응답 구조 변경 시 영향 범위 확인
-- TypeScript 기반 컴파일 타임 검증
-- 잘못된 필드 접근 방지
+    1. 프론트엔드 대화창에서 HTTP Bridge로 메시지 전송
+    2. src/http.ts가 메시지 수신
+    3. normalizeLoose로 텍스트 정규화
+    4. isWidgetCreateRequest로 위젯 생성 의도 확인
+    5. findWidgetEquipment로 대상 장비 추론
+    6. findWidgetSensor로 대상 센서 추론
+    7. SUPPORTED_WIDGET_VISUALIZATIONS에서 TREND/line 결정
+    8. buildWidgetPlan으로 실행 계획 생성
+    9. pendingActions에 5분 TTL로 저장
+    10. 프론트에 확인 메시지 반환
+    11. 사용자가 "적용해" 또는 "진행해" 입력
+    12. isApplyConfirmation 통과
+    13. pending action 실행
+    14. Dashboard API로 위젯 생성 요청
+    15. 생성 결과 반환
 
-## 실행 방법
+---
 
-### 1. 의존성 설치
+## 10. 안전 설계 포인트
+
+### 10.1. 즉시 실행 방지
+
+자연어 요청이 들어와도 DB 변경 API를 바로 호출하지 않습니다.
+
+적용 대상:
+
+- 위젯 생성
+- 위젯 수정
+- 레이아웃 변경
+- 자동 위젯 구성
+
+사용자 확인 후 실행합니다.
+
+---
+
+### 10.2. API 화이트리스트
+
+`config/api-protocol.json`을 통해 MCP가 접근 가능한 API 범위를 제한합니다.
+
+목적:
+
+- LLM의 임의 API 호출 방지
+- 위험 API 구분
+- 권한/리스크 기준 문서화
+
+---
+
+### 10.3. 응답 제한
+
+`limitArray()`를 통해 대량 데이터를 제한합니다.
+
+목적:
+
+- LLM context limit 초과 방지
+- 응답 지연 방지
+- MCP 클라이언트 안정성 확보
+
+---
+
+### 10.4. 타입 기반 위젯 생성
+
+센서 타입에 따라 적합한 위젯을 강제합니다.
+
+예시:
+
+    BOOLEAN -> STATUS
+    STRING -> STATUS 또는 LOG
+    FLOAT -> GAUGE/TREND
+    INTEGER -> GAUGE/TREND
+    log/message 계열 -> LOG
+
+목적:
+
+- 백엔드 validation 실패 방지
+- 프론트 렌더링 오류 방지
+- 사용자 요청 결과 예측 가능성 확보
+
+---
+
+## 11. 실행 방법
+
+### 11.1. 의존성 설치
 
     cd mcp-server
     npm install
 
-### 2. 환경변수 설정
+---
 
-`.env.example`을 참고해서 `.env` 파일을 생성합니다.
+### 11.2. 환경변수 설정
 
-    cp .env.example .env
+`.env.example`을 참고해 `.env`를 구성합니다.
 
-예시 설정 항목:
+예시:
 
     DASHBOARD_API_BASE_URL=http://localhost:8080
-    DASHBOARD_USERNAME=테스트계정
-    DASHBOARD_PASSWORD=테스트비밀번호
+    DASHBOARD_API_TOKEN=
+    REJECT_UNAUTHORIZED=true
+    MCP_HTTP_PORT=3333
 
 주의:
 
-- 실제 비밀번호는 GitHub Wiki에 올리지 않습니다.
-- 운영 서버에서는 환경변수 또는 별도 secret 관리 방식을 사용합니다.
+- 실제 토큰/비밀번호는 GitHub Wiki에 올리지 않습니다.
+- 운영 환경에서는 환경변수 또는 secret manager를 사용합니다.
 
-### 3. 빌드
+---
 
-    npm run build
+### 11.3. MCP Stdio Server 실행
 
-### 4. MCP 서버 실행
-
-    npm start
-
-또는 개발 모드 스크립트가 있는 경우 package.json 기준으로 실행합니다.
+개발 모드:
 
     npm run dev
 
-## MCP 클라이언트 연결
+빌드:
 
-### Claude Desktop
+    npm run build
 
-`config/claude-desktop.example.json` 또는 `config/claude-desktop-no-cwd.example.json`을 참고해 Claude Desktop 설정 파일에 MCP 서버를 등록합니다.
+빌드 결과 실행:
 
-설정 목적:
+    npm start
 
-- Claude Desktop에서 Dashboard MCP 도구 호출
-- 자연어로 Dashboard API 테스트
-- 대시보드/장비/센서/위젯 관리 자동화
+---
 
-### Cursor
+### 11.4. HTTP Bridge 실행
 
-`config/cursor-mcp.example.json`을 참고해 Cursor MCP 설정에 서버를 등록합니다.
+개발 모드:
 
-설정 목적:
+    npm run http
 
-- Cursor에서 Dashboard API 도구 호출
-- 개발 중 API 테스트 및 문서 확인
-- 코드 작업 중 MCP 기반 기능 확인
+빌드 후 실행:
 
-## 주요 MCP 도구 범위
+    npm run start:http
 
-MCP 서버는 다음 도메인의 기능을 제공합니다.
+기본 접속:
 
-### Auth
+    http://localhost:3333
 
-- 로그인
-- 사용자 인증 확인
-- 현재 사용자 정보 조회
+---
 
-### Dashboard
+### 11.5. 타입 체크
 
-- 대시보드 생성
-- 대시보드 목록 조회
-- 대시보드 수정
-- 대시보드 삭제
+    npm run typecheck
 
-### Equipment
+---
 
-- 장비 생성
-- 장비 검색
-- 대시보드별 장비 조회
-- 장비 수정
-- 장비 삭제
-- 자동 탐지 장비 등록
+## 12. 테스트 방법
 
-### Sensor
+### 12.1. Smoke Test
 
-- 센서 생성
-- 센서 조회
-- 장비별 센서 조회
-- 센서 검색
-- 센서 이력 조회
+    npm run smoke
 
-### Widget
+검증 대상:
+
+- 백엔드 API 연결
+- health check
+- 인증 흐름
+- 주요 API 최소 호출
+
+---
+
+### 12.2. Widget Test
+
+    npm run widget-test
+
+검증 대상:
 
 - 위젯 생성
 - 위젯 조회
 - 위젯 수정
 - 위젯 삭제
-- 레이아웃 검증
+- 자동 위젯 구성
 
-### Health
+---
 
-- 백엔드 서버 상태 확인
-- API 연결 상태 확인
+### 12.3. Ollama Chat Test
 
-### Protocol
+    npm run ollama-chat
 
-- Dashboard API 프로토콜 조회
-- API 명세 확인
+검증 대상:
 
-## 테스트 방법
+- 로컬 LLM 기반 자연어 명령
+- Dashboard API 호출 흐름
+- 자연어 기반 위젯 생성 시나리오
 
-### Smoke Test
+---
 
-기본 연결과 인증, 주요 API 응답을 빠르게 확인합니다.
+## 13. 운영 및 유지보수 체크리스트
 
-    npm run smoke-test
+### 13.1. 백엔드 API 변경 시 확인할 파일
 
-또는 스크립트를 직접 실행합니다.
+    config/api-protocol.json
+    src/types/api.ts
+    src/client/dashboardApi.ts
+    src/tools/*.ts
+    API_INTEGRATION.md
+    scripts/smoke-test.ts
+    scripts/widget-test.ts
 
-    npx tsx scripts/smoke-test.ts
+---
 
-### Widget Test
+### 13.2. Tool 추가 시 작업 순서
 
-위젯 관련 API 동작을 확인합니다.
+    1. 백엔드 API 명세 확인
+    2. src/types/api.ts 타입 추가
+    3. src/client/dashboardApi.ts 호출 함수 추가
+    4. src/tools/하위 파일에 Tool 구현
+    5. src/tools/index.ts에 등록
+    6. config/api-protocol.json 업데이트
+    7. 테스트 스크립트 추가 또는 수정
+    8. npm run typecheck 실행
+    9. smoke/widget 테스트 실행
 
-    npx tsx scripts/widget-test.ts
+---
 
-### Ollama Chat Test
+### 13.3. HTTP Bridge 자연어 기능 수정 시 확인할 부분
 
-로컬 LLM 기반 대화형 테스트를 수행합니다.
+    src/http.ts
+    SENSOR_KEYWORDS
+    SUPPORTED_WIDGET_VISUALIZATIONS
+    isWidgetCreateRequest
+    findWidgetEquipment
+    findWidgetSensor
+    buildWidgetPlan
+    PendingAction TTL
+    isApplyConfirmation
 
-    npx tsx scripts/ollama-chat.ts
+주의:
 
-## 운영 시 주의사항
+- 자연어 매칭 규칙은 프론트 UX와 직접 연결됩니다.
+- 잘못 수정하면 사용자가 입력한 문장이 엉뚱한 위젯 생성으로 이어질 수 있습니다.
+- DB 변경 작업은 반드시 PendingAction 확인 흐름을 유지해야 합니다.
 
-### 1. 비밀값 관리
+---
 
-다음 값은 GitHub Wiki나 Git 저장소에 올리지 않습니다.
+### 13.4. 위젯 자동 생성 로직 수정 시 확인할 부분
 
-- 실제 사용자 비밀번호
-- JWT 토큰
-- 운영 DB 비밀번호
-- 운영 API Secret
-- 개인 `.env`
+    src/tools/widget.ts
+    inferWidgetType
+    inferChartType
+    auto_create_widgets_for_equipment
+    limitArray
+    Widget 관련 API DTO
 
-### 2. API Base URL 관리
+주의:
 
-환경별로 Dashboard API 주소가 다를 수 있습니다.
+- 센서 타입과 위젯 타입 매핑이 깨지면 프론트 렌더링 오류가 발생할 수 있습니다.
+- LOG/STATUS/TREND/GAUGE 매핑 기준은 백엔드와 프론트 위젯 타입 정의와 일치해야 합니다.
 
-예시:
+---
 
-    로컬: http://localhost:8080
-    운영: https://api.example.com
-    EC2 직접 접근: http://서버IP:8080
+## 14. 보안 주의사항
 
-프론트가 HTTPS 환경에서 동작하는 경우, 백엔드도 HTTPS로 제공되어야 Mixed Content 문제가 발생하지 않습니다.
+위키에 올리면 안 되는 값:
 
-### 3. MCP 서버와 백엔드 버전 일치
+- JWT Secret
+- 실제 JWT Token
+- DB 비밀번호
+- 운영 계정 비밀번호
+- AWS Access Key
+- GitHub Token
+- `.env` 실제 값
+- 서버 private key
+- PEM 키
 
-백엔드 API가 변경되면 다음 파일들을 함께 확인해야 합니다.
+위키에 올려도 되는 값:
 
-- `config/api-protocol.json`
-- `src/types/api.ts`
-- `src/client/dashboardApi.ts`
-- 관련 `src/tools/*.ts`
-- `API_INTEGRATION.md`
+- `.env.example` 형태의 키 이름
+- 로컬 개발용 예시 주소
+- API 경로
+- Tool 이름
+- 타입 구조
+- 실행 명령어
 
-### 4. Swagger와 MCP 도구 동기화
+---
 
-Swagger에 새 API가 추가되면 MCP 서버에도 필요한 도구를 추가해야 합니다.
+## 15. 요약
 
-확인 순서:
+`mcp-server`는 Dashboard 백엔드 API를 LLM/MCP 환경에서 안전하게 호출하기 위한 중간 서버입니다.
 
-    1. Swagger에서 새 API 확인
-    2. api-protocol.json 업데이트
-    3. types/api.ts 타입 추가
-    4. dashboardApi.ts에 호출 함수 추가
-    5. tools 폴더에 MCP tool 등록
-    6. smoke-test 또는 별도 테스트 스크립트로 검증
+핵심 구성:
 
-## 유지보수 체크리스트
+- `src/index.ts`: MCP Stdio Server 진입점
+- `src/http.ts`: 프론트 대화창용 HTTP Bridge 및 자연어 라우터
+- `src/client/dashboardApi.ts`: Spring Backend API 클라이언트
+- `src/tools/*.ts`: MCP Tool 비즈니스 로직
+- `src/tools/widget.ts`: 위젯 자동 생성/배치 핵심 로직
+- `config/api-protocol.json`: API 화이트리스트 및 접근 규칙
+- `API_INTEGRATION.md`: 백엔드 API 식별자/응답 제한 정책
+- `scripts/*.ts`: smoke/widget/ollama 테스트 스크립트
 
-백엔드 API 변경 시:
+가장 중요한 설계 원칙:
 
-- API 경로가 바뀌었는지 확인
-- 요청 DTO가 바뀌었는지 확인
-- 응답 DTO가 바뀌었는지 확인
-- 인증 필요 여부가 바뀌었는지 확인
-- MCP tool 입력 스키마를 수정해야 하는지 확인
-- 테스트 스크립트가 깨지는지 확인
-
-MCP 도구 추가 시:
-
-- `src/tools`에 tool 구현 추가
-- `src/tools/index.ts`에 등록
-- 필요한 API 타입을 `src/types/api.ts`에 추가
-- 필요한 API 호출 함수를 `src/client/dashboardApi.ts`에 추가
-- `config/api-protocol.json` 업데이트
-- smoke test 또는 전용 테스트 추가
-
-환경 변경 시:
-
-- `.env.example` 업데이트
-- README 실행 방법 업데이트
-- Claude Desktop/Cursor 예시 설정 업데이트
-- 실제 secret 값은 문서에 포함하지 않음
-
-## 요약
-
-`mcp-server`는 Dashboard 백엔드 API를 MCP 클라이언트에서 사용할 수 있게 연결하는 중간 서버입니다.
-
-핵심 구성은 다음과 같습니다.
-
-- `src/index.ts`: MCP 서버 진입점
-- `src/client/dashboardApi.ts`: Dashboard API HTTP 클라이언트
-- `src/tools/*`: MCP로 노출되는 기능별 도구
-- `src/types/api.ts`: API 타입 정의
-- `config/*`: API 프로토콜 및 MCP 클라이언트 설정 예시
-- `scripts/*`: 테스트 및 검증 스크립트
-
-이 서버를 통해 Claude Desktop, Cursor, 로컬 테스트 스크립트에서 Dashboard의 인증, 대시보드, 장비, 센서, 위젯 기능을 직접 호출하고 검증할 수 있습니다.
+1. LLM이 직접 위험 API를 무제한 호출하지 않도록 제한한다.
+2. 자연어 요청은 즉시 DB 변경하지 않고 PendingAction 확인 단계를 거친다.
+3. 장비/센서/위젯 식별자는 백엔드 PK 기준으로 명확히 매핑한다.
+4. 대량 응답은 limit을 걸어 MCP/LLM context overflow를 방지한다.
+5. 센서 타입에 따라 적절한 위젯 타입을 결정적으로 선택한다.
