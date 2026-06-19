@@ -4,7 +4,7 @@
 
 ## 핵심 문서
 
-- [캡스톤 프로젝트 최종 위키 정리]https://github.com/jaewoongyoo/2026_Capstone_Team1/wiki/%EC%BA%A1%EC%8A%A4%ED%86%A4-%ED%94%84%EB%A1%9C%EC%A0%9D%ED%8A%B8-%EC%B5%9C%EC%A2%85-%EC%9C%84%ED%82%A4-%EC%A0%95%EB%A6%AC))
+- [캡스톤 프로젝트 최종 위키 정리](https://github.com/jaewoongyoo/2026_Capstone_Team1/wiki/%EC%BA%A1%EC%8A%A4%ED%86%A4-%ED%94%84%EB%A1%9C%EC%A0%9D%ED%8A%B8-%EC%B5%9C%EC%A2%85-%EC%9C%84%ED%82%A4-%EC%A0%95%EB%A6%AC)
 - [Dashboard MCP Server](./Dashboard-MCP-Server)
 - [PPT 계획](./PPT-계획)
 
